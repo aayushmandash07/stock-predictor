@@ -9,33 +9,41 @@ def add_indicators(df):
     gain = d.clip(lower=0).ewm(alpha=1/14, adjust=False, min_periods=14).mean()
     loss = (-d.clip(upper=0)).ewm(alpha=1/14, adjust=False, min_periods=14).mean()
     df["RSI"] = 100 - 100 / (1 + gain / loss)
+    # Exit level: the higher of the 200-day average and 10% under the 60-day high
+    df["Exit"] = np.maximum(df["SMA200"], c.rolling(60).max() * 0.9)
+    df["Entry"] = (c > df.SMA50) & (df.SMA50 > df.SMA200) & (df.RSI < 70) & (c > df.Exit)
     return df
 
-def verdict(df):
+def decide(df, news_score):
+    """news_score is the average headline score (-1 to 1), or None if there is no news."""
     r = df.iloc[-1]
-    checks = [
-        (r.Close > r.SMA50, "Price is above its 50-day average", "Price is at or below its 50-day average"),
-        (r.SMA50 > r.SMA200, "50-day average is above the 200-day (uptrend)", "50-day average is not above the 200-day (weak trend)"),
-    ]
-    score = sum(1 if ok else -1 for ok, _, _ in checks)
-    reasons = [yes if ok else no for ok, yes, no in checks]
-    if r.RSI > 70:
-        score -= 1
-        reasons.append(f"RSI {r.RSI:.0f}: may be overbought")
-    elif r.RSI < 30:
-        score += 1
-        reasons.append(f"RSI {r.RSI:.0f}: may be oversold")
+    checks = {
+        "Price is above its 50-day average": r.Close > r.SMA50,
+        "50-day average is above the 200-day (uptrend)": r.SMA50 > r.SMA200,
+        f"RSI is below 70, so not overheated (now {r.RSI:.0f})": r.RSI < 70,
+        "Price is above the exit level": r.Close > r.Exit,
+        "News is not negative": news_score is not None and news_score > -0.15,
+    }
+    if r.Close <= r.Exit:
+        label = "No: don't invest. If you hold it, the exit signal is on"
+    elif all(checks.values()):
+        label = "Yes: entry conditions are met"
     else:
-        reasons.append(f"RSI {r.RSI:.0f}: neutral")
-    label = "Leans buy" if score >= 2 else "Leans sell" if score <= -2 else "Hold / wait"
-    return label, score, reasons
+        label = "Wait: not a good entry yet. If you hold it, no exit signal"
+    return label, checks
 
 def backtest(df, cost=0.002):
-    """Hold while 50-day > 200-day, else cash. Acts the next day. Taxes not included."""
+    """Price rules only (no news). Acts the next day. Taxes not included."""
     d = df.dropna(subset=["SMA200"])
-    pos = (d.SMA50 > d.SMA200).astype(int).shift(1).fillna(0)
+    held, pos = 0, []
+    for r in d.itertuples():
+        if held and r.Close <= r.Exit:
+            held = 0
+        elif not held and r.Entry:
+            held = 1
+        pos.append(held)
+    d = d.assign(pos=pos)
+    p = d.pos.shift(1).fillna(0)
     ret = d.Close.pct_change().fillna(0)
-    trades = pos.diff().abs().fillna(0)
-    strategy = np.prod(1 + pos * ret - trades * cost) - 1
-    hold = np.prod(1 + ret) - 1
-    return strategy, hold
+    strategy = np.prod(1 + p * ret - p.diff().abs().fillna(0) * cost) - 1
+    return strategy, np.prod(1 + ret) - 1
